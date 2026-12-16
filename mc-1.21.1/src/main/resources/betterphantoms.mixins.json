@@ -8,6 +8,8 @@
   ],
   "mixins": [
     "EndDragonFightMixin",
+    "AnvilMenuMixin",
+    "PhantomMoveControlMixin",
     "PhantomAccessor",
     "PhantomAttackPlayerTargetGoalMixin",
     "PhantomAttackStrategyGoalMixin",

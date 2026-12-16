@@ -20,7 +20,10 @@ public final class BetterPhantomsMod {
         modContainer.registerConfig(ModConfig.Type.COMMON, Config.SPEC);
         NeoForge.EVENT_BUS.addListener(BetterPhantomsMod::onSpawnPlacementCheck);
         NeoForge.EVENT_BUS.addListener(BetterPhantomsMod::onFinalizeSpawn);
-        NeoForge.EVENT_BUS.addListener(ElytraRepairController::onAnvilUpdate);
+        NeoForge.EVENT_BUS.addListener(EndPhantomSpawnController::onChunkLoad);
+        NeoForge.EVENT_BUS.addListener(EndPhantomSpawnController::onChunkUnload);
+        NeoForge.EVENT_BUS.addListener(DragonFightPhantomManager::onEntityJoin);
+        NeoForge.EVENT_BUS.addListener(DragonFightPhantomManager::onEntityLeave);
         NeoForge.EVENT_BUS.addListener(EndPhantomSpawnController::onSpawnPlacementCheck);
         NeoForge.EVENT_BUS.addListener(EndPhantomSpawnController::onFinalizeSpawn);
         NeoForge.EVENT_BUS.addListener(EndPhantomBehaviorController::onEntityTickPost);

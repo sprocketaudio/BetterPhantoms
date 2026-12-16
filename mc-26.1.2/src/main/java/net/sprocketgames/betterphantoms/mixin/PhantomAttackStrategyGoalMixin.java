@@ -26,6 +26,6 @@ public abstract class PhantomAttackStrategyGoalMixin {
             return;
         }
 
-        cir.setReturnValue(player.isAlive() && !player.isSpectator() && !player.isCreative());
+        cir.setReturnValue(player.level() == phantom.level() && player.isAlive() && !player.isSpectator() && !player.isCreative());
     }
 }

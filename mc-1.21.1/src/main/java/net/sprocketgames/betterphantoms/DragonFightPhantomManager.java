@@ -2,11 +2,9 @@ package net.sprocketgames.betterphantoms;
 
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
 import javax.annotation.Nullable;
 import net.minecraft.core.BlockPos;
@@ -27,6 +25,8 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
+import net.neoforged.neoforge.event.entity.EntityJoinLevelEvent;
+import net.neoforged.neoforge.event.entity.EntityLeaveLevelEvent;
 import net.neoforged.neoforge.event.server.ServerStoppedEvent;
 import net.neoforged.neoforge.event.tick.ServerTickEvent;
 
@@ -39,7 +39,9 @@ public final class DragonFightPhantomManager {
     private static final int PHANTOM_SPAWN_Y_RANGE = 8;
     public static final String FIGHT_PHANTOM_TAG = BetterPhantomsMod.MOD_ID + ":dragon_fight_wave";
     public static final String FRENZY_PHANTOM_TAG = BetterPhantomsMod.MOD_ID + ":dragon_fight_frenzy";
-    private static final Map<net.minecraft.resources.ResourceKey<Level>, FightState> STATES = new HashMap<>();
+    private static final String DRAGON_ID = BetterPhantomsMod.MOD_ID + ":dragon_id";
+    private static final String FRENZY_UNTIL = BetterPhantomsMod.MOD_ID + ":frenzy_until";
+    private static final Map<ServerLevel, FightState> STATES = new HashMap<>();
 
     private DragonFightPhantomManager() {}
 
@@ -65,60 +67,95 @@ public final class DragonFightPhantomManager {
         }
 
         int waveSize = getWaveSize(level.random, fight.getCrystalsAlive());
-        if (waveSize <= 0) {
-            return;
+        FightState state = stateFor(level, fight.getDragonUUID());
+        if (waveSize > 0) {
+            int spawnTick = level.getServer().getTickCount() + WAVE_DELAY_TICKS;
+            state.pendingWaves.add(new PendingWave(crystal.blockPosition(), spawnTick, waveSize));
         }
-
-        FightState state = STATES.computeIfAbsent(level.dimension(), key -> new FightState());
-        int spawnTick = level.getServer().getTickCount() + WAVE_DELAY_TICKS;
-        state.pendingWaves.add(new PendingWave(crystal.blockPosition(), spawnTick, waveSize));
 
         if (fight.getCrystalsAlive() == 0) {
             applyFrenzy(level, state, crystal.blockPosition());
         }
     }
 
-    public static void onServerTickPost(ServerTickEvent.Post event) {
-        if (!Config.enableDragonFightPhantomWaves) {
-            clearAllTrackedState(event.getServer());
+    private static FightState stateFor(ServerLevel level, UUID dragonId) {
+        FightState current = STATES.get(level);
+        if (current == null || !current.dragonId.equals(dragonId)) {
+            if (current != null) {
+                current.trackedPhantoms.values().forEach(DragonFightPhantomManager::clearFight);
+            }
+            current = new FightState(dragonId);
+            STATES.put(level, current);
+        }
+        return current;
+    }
+
+    // The dragon can still be loading when its phantoms join. Check the saved fight
+    // identity without looking up entities or loading any chunks from the join event.
+    public static void onEntityJoin(EntityJoinLevelEvent event) {
+        if (!(event.getEntity() instanceof Phantom phantom) || !(event.getLevel() instanceof ServerLevel level)) {
+            return;
+        }
+        if (!phantom.getTags().contains(FIGHT_PHANTOM_TAG)) {
+            if (phantom.getTags().contains(FRENZY_PHANTOM_TAG)) {
+                clearFrenzy(phantom);
+            }
             return;
         }
 
-        int serverTick = event.getServer().getTickCount();
-        Iterator<Map.Entry<net.minecraft.resources.ResourceKey<Level>, FightState>> stateIterator = STATES.entrySet().iterator();
+        EndDragonFight fight = level.getDragonFight();
+        if (!Config.enableDragonFightPhantomWaves || !level.dimension().equals(Level.END)
+                || fight == null || fight.dragonKilled || fight.getDragonUUID() == null
+                || !fight.getDragonUUID().toString().equals(phantom.getPersistentData().getString(DRAGON_ID))) {
+            clearFight(phantom);
+            return;
+        }
 
-        while (stateIterator.hasNext()) {
-            Map.Entry<net.minecraft.resources.ResourceKey<Level>, FightState> entry = stateIterator.next();
-            ServerLevel level = event.getServer().getLevel(entry.getKey());
-            if (level == null) {
-                continue;
+        FightState state = stateFor(level, fight.getDragonUUID());
+        if (state.trackedPhantoms.size() >= Config.activeFightPhantomCap) {
+            // Preserve returning entities, including named ones, without granting extra wave slots.
+            clearFight(phantom);
+            return;
+        }
+        state.trackedPhantoms.put(phantom.getUUID(), phantom);
+        expireFrenzy(phantom, level.getGameTime());
+    }
+
+    public static void onEntityLeave(EntityLeaveLevelEvent event) {
+        if (event.getEntity() instanceof Phantom phantom && event.getLevel() instanceof ServerLevel level) {
+            FightState state = STATES.get(level);
+            if (state != null) {
+                state.trackedPhantoms.remove(phantom.getUUID(), phantom);
             }
+        }
+    }
 
+    public static void onServerTickPost(ServerTickEvent.Post event) {
+        int serverTick = event.getServer().getTickCount();
+        Iterator<Map.Entry<ServerLevel, FightState>> stateIterator = STATES.entrySet().iterator();
+        while (stateIterator.hasNext()) {
+            var entry = stateIterator.next();
+            ServerLevel level = entry.getKey();
             FightState state = entry.getValue();
             EndDragonFight fight = level.getDragonFight();
-            if (!isDragonFightActive(level, fight)) {
-                state.pendingWaves.clear();
-                clearFightTags(level, state);
-                clearFrenzyTags(level, state);
-                state.trackedPhantoms.clear();
+            if (!Config.enableDragonFightPhantomWaves || fight == null || fight.dragonKilled
+                    || !state.dragonId.equals(fight.getDragonUUID())) {
+                state.trackedPhantoms.values().forEach(DragonFightPhantomManager::clearFight);
                 stateIterator.remove();
                 continue;
             }
 
-            pruneTrackedPhantoms(level, state);
-            expireFrenzy(level, state, serverTick);
-
+            refreshTrackedPhantoms(level, state);
             Iterator<PendingWave> waveIterator = state.pendingWaves.iterator();
             while (waveIterator.hasNext()) {
                 PendingWave wave = waveIterator.next();
-                if (wave.spawnTick > serverTick) {
-                    continue;
+                if (wave.spawnTick <= serverTick) {
+                    if (isDragonFightActive(level, fight)) {
+                        spawnWave(level, state, wave);
+                    }
+                    waveIterator.remove();
                 }
-
-                spawnWave(level, state, wave);
-                waveIterator.remove();
             }
-
             if (state.pendingWaves.isEmpty() && state.trackedPhantoms.isEmpty()) {
                 stateIterator.remove();
             }
@@ -126,7 +163,7 @@ public final class DragonFightPhantomManager {
     }
 
     public static void onServerStopped(ServerStoppedEvent event) {
-        clearAllTrackedState(event.getServer());
+        STATES.clear();
     }
 
     private static boolean isDragonFightActive(ServerLevel level, EndDragonFight fight) {
@@ -173,63 +210,44 @@ public final class DragonFightPhantomManager {
         return waveSize;
     }
 
-    private static void pruneTrackedPhantoms(ServerLevel level, FightState state) {
-        state.trackedPhantoms.removeIf(uuid -> {
-            Entity entity = level.getEntity(uuid);
-            return !(entity instanceof Phantom phantom) || !phantom.isAlive() || !phantom.getTags().contains(FIGHT_PHANTOM_TAG);
-        });
-        state.frenzyExpiryByPhantom.keySet().removeIf(uuid -> {
-            Entity entity = level.getEntity(uuid);
-            return !(entity instanceof Phantom phantom) || !phantom.isAlive();
-        });
-    }
-
-    private static void expireFrenzy(ServerLevel level, FightState state, int serverTick) {
-        Iterator<Map.Entry<UUID, Integer>> iterator = state.frenzyExpiryByPhantom.entrySet().iterator();
-        while (iterator.hasNext()) {
-            Map.Entry<UUID, Integer> entry = iterator.next();
-            if (entry.getValue() > serverTick) {
-                continue;
-            }
-
-            Entity entity = level.getEntity(entry.getKey());
-            if (entity instanceof Phantom phantom && phantom.isAlive()) {
-                phantom.removeTag(FRENZY_PHANTOM_TAG);
-            }
-            iterator.remove();
-        }
-    }
-
-    private static void clearAllTrackedState(net.minecraft.server.MinecraftServer server) {
-        for (Map.Entry<net.minecraft.resources.ResourceKey<Level>, FightState> entry : STATES.entrySet()) {
-            ServerLevel level = server.getLevel(entry.getKey());
-            if (level == null) {
-                continue;
-            }
-            clearFightTags(level, entry.getValue());
-            clearFrenzyTags(level, entry.getValue());
-        }
-        STATES.clear();
-    }
-
-    private static void clearFightTags(ServerLevel level, FightState state) {
-        for (UUID uuid : state.trackedPhantoms) {
-            Entity entity = level.getEntity(uuid);
-            if (entity instanceof Phantom phantom && phantom.isAlive()) {
-                phantom.removeTag(FIGHT_PHANTOM_TAG);
+    private static void refreshTrackedPhantoms(ServerLevel level, FightState state) {
+        Iterator<Phantom> phantoms = state.trackedPhantoms.values().iterator();
+        while (phantoms.hasNext()) {
+            Phantom phantom = phantoms.next();
+            if (!phantom.isAlive() || !phantom.getTags().contains(FIGHT_PHANTOM_TAG)) {
+                phantoms.remove();
+            } else {
+                expireFrenzy(phantom, level.getGameTime());
             }
         }
     }
 
-    private static void clearFrenzyTags(ServerLevel level, FightState state) {
-        for (UUID uuid : state.frenzyExpiryByPhantom.keySet()) {
-            Entity entity = level.getEntity(uuid);
-            if (entity instanceof Phantom phantom && phantom.isAlive()) {
-                phantom.removeTag(FRENZY_PHANTOM_TAG);
-                phantom.removeEffect(MobEffects.GLOWING);
-            }
+    private static long frenzyDeadline(Phantom phantom) {
+        return phantom.getPersistentData().getLong(FRENZY_UNTIL);
+    }
+
+    static boolean isFrenzied(Phantom phantom) {
+        return phantom.getTags().contains(FRENZY_PHANTOM_TAG)
+                && frenzyDeadline(phantom) > phantom.level().getGameTime();
+    }
+
+    private static void expireFrenzy(Phantom phantom, long now) {
+        if (phantom.getTags().contains(FRENZY_PHANTOM_TAG) && frenzyDeadline(phantom) <= now) {
+            clearFrenzy(phantom);
         }
-        state.frenzyExpiryByPhantom.clear();
+    }
+
+    private static void clearFrenzy(Phantom phantom) {
+        if (phantom.removeTag(FRENZY_PHANTOM_TAG)) {
+            phantom.removeEffect(MobEffects.GLOWING);
+        }
+        phantom.getPersistentData().remove(FRENZY_UNTIL);
+    }
+
+    private static void clearFight(Phantom phantom) {
+        clearFrenzy(phantom);
+        phantom.removeTag(FIGHT_PHANTOM_TAG);
+        phantom.getPersistentData().remove(DRAGON_ID);
     }
 
     private static void spawnWave(ServerLevel level, FightState state, PendingWave wave) {
@@ -268,14 +286,15 @@ public final class DragonFightPhantomManager {
         phantom.finalizeSpawn(level, level.getCurrentDifficultyAt(spawnPos), MobSpawnType.EVENT, null);
         EndPhantomSpawnController.applyPhantomHealthTuning(phantom, Config.dragonFightPhantomHealthMultiplier);
         phantom.addTag(FIGHT_PHANTOM_TAG);
+        phantom.getPersistentData().putString(DRAGON_ID, state.dragonId.toString());
 
         ServerPlayer target = findNearestTarget(level, phantom);
         if (target != null) {
             phantom.setTarget(target);
         }
 
-        if (level.addFreshEntity(phantom)) {
-            state.trackedPhantoms.add(phantom.getUUID());
+        if (!level.addFreshEntity(phantom)) {
+            state.trackedPhantoms.remove(phantom.getUUID(), phantom);
         }
     }
 
@@ -301,17 +320,12 @@ public final class DragonFightPhantomManager {
 
     private static void applyFrenzy(ServerLevel level, FightState state, BlockPos crystalPos) {
         int frenzyDurationTicks = Math.max(1, Config.frenzyDurationSeconds) * 20;
-        int frenzyExpiresAt = level.getServer().getTickCount() + frenzyDurationTicks;
-        pruneTrackedPhantoms(level, state);
-
-        for (UUID uuid : state.trackedPhantoms) {
-            Entity entity = level.getEntity(uuid);
-            if (entity instanceof Phantom phantom && phantom.isAlive()) {
-                phantom.addEffect(new MobEffectInstance(MobEffects.MOVEMENT_SPEED, frenzyDurationTicks, 1, false, false, true));
-                phantom.addEffect(new MobEffectInstance(MobEffects.GLOWING, frenzyDurationTicks, 0, false, false, false));
-                phantom.addTag(FRENZY_PHANTOM_TAG);
-                state.frenzyExpiryByPhantom.put(uuid, frenzyExpiresAt);
-            }
+        long frenzyExpiresAt = level.getGameTime() + frenzyDurationTicks;
+        refreshTrackedPhantoms(level, state);
+        for (Phantom phantom : state.trackedPhantoms.values()) {
+            phantom.addEffect(new MobEffectInstance(MobEffects.GLOWING, frenzyDurationTicks, 0, false, false, false));
+            phantom.addTag(FRENZY_PHANTOM_TAG);
+            phantom.getPersistentData().putLong(FRENZY_UNTIL, frenzyExpiresAt);
         }
 
         level.playSound(
@@ -325,9 +339,13 @@ public final class DragonFightPhantomManager {
     }
 
     private static final class FightState {
-        private final Set<UUID> trackedPhantoms = new HashSet<>();
+        private final UUID dragonId;
+        private final Map<UUID, Phantom> trackedPhantoms = new HashMap<>();
         private final List<PendingWave> pendingWaves = new ArrayList<>();
-        private final Map<UUID, Integer> frenzyExpiryByPhantom = new HashMap<>();
+
+        private FightState(UUID dragonId) {
+            this.dragonId = dragonId;
+        }
     }
 
     private record PendingWave(BlockPos origin, int spawnTick, int size) {}
