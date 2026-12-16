@@ -8,15 +8,10 @@ import javax.annotation.Nullable;
 import net.minecraft.core.BlockPos;
 import net.minecraft.util.Mth;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.effect.MobEffectInstance;
-import net.minecraft.world.effect.MobEffects;
-import net.minecraft.world.entity.Entity;
-import net.minecraft.world.entity.boss.enderdragon.EnderDragon;
 import net.minecraft.world.entity.monster.Phantom;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
-import net.minecraft.world.level.dimension.end.EndDragonFight;
 import net.neoforged.neoforge.event.entity.EntityLeaveLevelEvent;
 import net.neoforged.neoforge.event.server.ServerStoppedEvent;
 import net.neoforged.neoforge.event.tick.EntityTickEvent;
@@ -104,7 +99,7 @@ public final class EndPhantomBehaviorController {
     }
 
     public static void onEntityLeaveLevel(EntityLeaveLevelEvent event) {
-        if (event.getEntity() instanceof Phantom phantom) {
+        if (event.getLevel() instanceof ServerLevel && event.getEntity() instanceof Phantom phantom) {
             STATES.remove(phantom.getUUID());
         }
     }
@@ -171,10 +166,6 @@ public final class EndPhantomBehaviorController {
             if (tick >= state.nextAnchorUpdateTick) {
                 setCombatAnchor(accessor, phantom, committed);
                 state.nextAnchorUpdateTick = tick + LOITER_ANCHOR_RECHECK_TICKS;
-            }
-
-            if (state.nearEndCity && Config.endCityDiveSpeedBonus > 0.0D) {
-                applyEndCityDivePressure(phantom);
             }
 
             if (state.commitTicksRemaining <= 0) {
@@ -254,7 +245,7 @@ public final class EndPhantomBehaviorController {
             double maxHorizontalRangeSqr,
             double maxVerticalRange
     ) {
-        if (player == null || !player.isAlive() || player.isSpectator() || player.isCreative()) {
+        if (player == null || player.level() != phantom.level() || !player.isAlive() || player.isSpectator() || player.isCreative()) {
             return false;
         }
         return horizontalDistanceSqr(phantom, player) <= maxHorizontalRangeSqr
@@ -517,21 +508,7 @@ public final class EndPhantomBehaviorController {
     }
 
     private static boolean isFrenzied(Phantom phantom) {
-        if (!phantom.getTags().contains(DragonFightPhantomManager.FRENZY_PHANTOM_TAG)) {
-            return false;
-        }
-
-        if (!(phantom.level() instanceof ServerLevel level)) {
-            return false;
-        }
-
-        EndDragonFight fight = level.getDragonFight();
-        if (fight == null || fight.getDragonUUID() == null) {
-            return false;
-        }
-
-        Entity dragon = level.getEntity(fight.getDragonUUID());
-        return dragon instanceof EnderDragon enderDragon && enderDragon.isAlive();
+        return DragonFightPhantomManager.isFrenzied(phantom);
     }
 
     private static boolean allowsCityLayerAggro(
@@ -550,20 +527,18 @@ public final class EndPhantomBehaviorController {
         return player.getY() >= phantom.getY() - END_CITY_HIGH_LAYER_ENGAGE_VERTICAL_WINDOW;
     }
 
-    private static void applyEndCityDivePressure(Phantom phantom) {
-        double bonus = Math.max(0.0D, Config.endCityDiveSpeedBonus);
-        if (bonus <= 0.0D) {
-            return;
+    // Scale the controller's desired velocity once, before vanilla acceleration and drag.
+    public static double swoopMultiplier(Phantom phantom) {
+        if (!(phantom.level() instanceof ServerLevel level) || !level.dimension().equals(net.minecraft.world.level.Level.END)
+                || phantom.attackPhase != Phantom.AttackPhase.SWOOP || phantom.getTarget() == null
+                || phantom.getTarget().level() != level) {
+            return 1.0D;
         }
-
-        int amplifier = Mth.clamp((int) Math.floor(Math.max(0.0D, bonus - 0.1D) / 0.25D), 0, 4);
-        int duration = Mth.clamp((int) Math.round(30 + (bonus * 40.0D)), 20, 100);
-        MobEffectInstance current = phantom.getEffect(MobEffects.MOVEMENT_SPEED);
-        if (current != null && current.getAmplifier() >= amplifier && current.getDuration() > 10) {
-            return;
+        if (isFrenzied(phantom)) {
+            return 1.4D;
         }
-
-        phantom.addEffect(new MobEffectInstance(MobEffects.MOVEMENT_SPEED, duration, amplifier, false, false, true));
+        PhantomState state = STATES.get(phantom.getUUID());
+        return state != null && state.nearEndCity ? 1.0D + Mth.clamp(Config.endCityDiveSpeedBonus, 0.0D, 2.0D) : 1.0D;
     }
 
     private static double horizontalDistanceSqr(Phantom phantom, Player player) {

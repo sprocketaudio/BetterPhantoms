@@ -1,13 +1,13 @@
 package net.sprocketgames.betterphantoms;
 
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import it.unimi.dsi.fastutil.longs.LongSet;
 import java.util.HashMap;
-import java.util.Iterator;
 import java.util.Map;
 import javax.annotation.Nullable;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.core.registries.Registries;
-import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.tags.TagKey;
 import net.minecraft.util.Mth;
@@ -24,6 +24,7 @@ import net.minecraft.world.level.dimension.end.EndDragonFight;
 import net.minecraft.world.level.levelgen.structure.Structure;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.DifficultyInstance;
+import net.neoforged.neoforge.event.level.ChunkEvent;
 import net.neoforged.neoforge.event.server.ServerStoppedEvent;
 import net.neoforged.neoforge.event.entity.living.FinalizeSpawnEvent;
 import net.neoforged.neoforge.event.entity.living.MobSpawnEvent;
@@ -31,7 +32,6 @@ import net.neoforged.neoforge.event.entity.living.MobSpawnEvent;
 public final class EndPhantomSpawnController {
     private static final int SPAWN_WEIGHT_SCALE = 200;
     private static final int BASE_SPAWN_BONUS_WEIGHT = 4;
-    private static final int END_CITY_SEARCH_RADIUS_CHUNKS = 12;
     private static final int END_CITY_BONUS_RADIUS_CHUNKS = 4;
     private static final int END_CITY_BONUS_RADIUS_BLOCKS = END_CITY_BONUS_RADIUS_CHUNKS * 16;
     private static final int GENERAL_LOCAL_CAP = 2;
@@ -45,8 +45,6 @@ public final class EndPhantomSpawnController {
     private static final int ESCORT_VERTICAL_RANGE = 6;
     private static final int NATURAL_SPAWN_MIN_RAISE = 18;
     private static final int NATURAL_SPAWN_HEIGHT_VARIANCE = 6;
-    private static final long END_CITY_CACHE_TTL_TICKS = 200L;
-    private static final int END_CITY_CACHE_MAX_ENTRIES = 4096;
     private static final String HEALTH_TUNED_TAG = BetterPhantomsMod.MOD_ID + ":health_tuned";
     static final String CITY_HIGH_LAYER_TAG = BetterPhantomsMod.MOD_ID + ":city_high_layer";
     static final String CITY_LOW_LAYER_TAG = BetterPhantomsMod.MOD_ID + ":city_low_layer";
@@ -54,7 +52,7 @@ public final class EndPhantomSpawnController {
     private static final int END_CITY_LOW_LAYER_MAX_OFFSET = 6;
     private static final int END_CITY_HIGH_LAYER_MIN_OFFSET = 34;
     private static final int END_CITY_HIGH_LAYER_MAX_OFFSET = 50;
-    private static final Map<ResourceKey<Level>, Map<Long, EndCityCacheEntry>> END_CITY_CACHE = new HashMap<>();
+    private static final Map<ServerLevel, LongSet> LOADED_CITIES = new HashMap<>();
     private static final TagKey<Structure> END_CITY_BONUS_ZONE = TagKey.create(
             Registries.STRUCTURE,
             ResourceLocation.fromNamespaceAndPath(BetterPhantomsMod.MOD_ID, "end_city_bonus_zone")
@@ -77,14 +75,15 @@ public final class EndPhantomSpawnController {
             return;
         }
 
-        if (!Config.enableNaturalEndSpawningAfterDragonDeath || !isNaturalEndSpawningWindowOpen(level)) {
+        if (!Config.enableNaturalEndSpawningAfterDragonDeath || Config.generalEndSpawnWeight <= 0
+                || !isNaturalEndSpawningWindowOpen(level)) {
             event.setResult(MobSpawnEvent.SpawnPlacementCheck.Result.FAIL);
             return;
         }
 
         boolean nearEndCity = isNearEndCity(level, event.getPos());
         int localCap = nearEndCity ? END_CITY_LOCAL_CAP : GENERAL_LOCAL_CAP;
-        int nearbyPhantoms = countNearbyPhantoms(level, event.getPos(), null);
+        int nearbyPhantoms = countPatrol(level, event.getPos(), null).total;
         if (nearbyPhantoms >= localCap) {
             event.setResult(MobSpawnEvent.SpawnPlacementCheck.Result.FAIL);
             return;
@@ -120,29 +119,29 @@ public final class EndPhantomSpawnController {
             return;
         }
 
-        if (!Config.enableNaturalEndSpawningAfterDragonDeath || !isNaturalEndSpawningWindowOpen(level)) {
+        if (!Config.enableNaturalEndSpawningAfterDragonDeath || Config.generalEndSpawnWeight <= 0
+                || !isNaturalEndSpawningWindowOpen(level)) {
+            event.setSpawnCancelled(true);
             return;
         }
 
         boolean nearEndCity = isNearEndCity(level, leader.blockPosition());
         int localCap = nearEndCity ? END_CITY_LOCAL_CAP : GENERAL_LOCAL_CAP;
-        int nearbyPhantoms = countNearbyPhantoms(level, leader.blockPosition(), leader);
-        if (nearbyPhantoms >= localCap) {
+        PatrolCount nearby = countPatrol(level, leader.blockPosition(), leader);
+        if (nearby.total >= localCap) {
             event.setSpawnCancelled(true);
             return;
         }
 
         int wingmates = getWingmateCount(level, nearEndCity);
-        nearbyPhantoms = countNearbyPhantoms(level, leader.blockPosition(), leader);
-        int availableSlots = Math.max(0, localCap - nearbyPhantoms);
-        int spawnCount = Math.min(Math.max(0, wingmates), availableSlots);
+        // The leader is still being finalised and has not joined the level yet.
+        int spawnCount = Math.min(wingmates, localCap - nearby.total - 1);
         int totalGroup = spawnCount + 1;
 
         int lowLayerTargetCount = 0;
         int highLayerTargetCount = 0;
         if (nearEndCity) {
-            LayerCount nearbyLayers = countNearbyCityLayerPhantoms(level, leader.blockPosition(), leader);
-            LayerCount groupTargets = computeCityLayerTargets(totalGroup, nearbyLayers.low, nearbyLayers.high);
+            LayerCount groupTargets = computeCityLayerTargets(totalGroup, nearby.low, nearby.high);
             lowLayerTargetCount = groupTargets.low;
             highLayerTargetCount = groupTargets.high;
 
@@ -211,18 +210,25 @@ public final class EndPhantomSpawnController {
         return level.random.nextDouble() < GENERAL_PAIR_CHANCE ? 1 : 0;
     }
 
-    private static int countNearbyPhantoms(ServerLevel level, BlockPos center, @Nullable Phantom exclude) {
-        int count = 0;
-        for (Phantom phantom : level.getEntitiesOfClass(Phantom.class, new AABB(center).inflate(64.0D))) {
-            if (!phantom.isAlive()) {
+    private static PatrolCount countPatrol(ServerLevel level, BlockPos center, @Nullable Phantom exclude) {
+        // Count both patrol layers even when the incoming spawn is down on the island.
+        AABB bounds = new AABB(center.getX() - 64, level.getMinBuildHeight(), center.getZ() - 64,
+                center.getX() + 65, level.getMaxBuildHeight(), center.getZ() + 65);
+        int total = 0;
+        int low = 0;
+        int high = 0;
+        for (Phantom phantom : level.getEntitiesOfClass(Phantom.class, bounds)) {
+            if (!phantom.isAlive() || phantom == exclude) {
                 continue;
             }
-            if (exclude != null && phantom.getUUID().equals(exclude.getUUID())) {
-                continue;
+            total++;
+            if (phantom.getTags().contains(CITY_HIGH_LAYER_TAG)) {
+                high++;
+            } else if (phantom.getTags().contains(CITY_LOW_LAYER_TAG)) {
+                low++;
             }
-            count++;
         }
-        return count;
+        return new PatrolCount(total, low, high);
     }
 
     private static void liftToPatrolAltitude(ServerLevel level, Phantom phantom) {
@@ -317,25 +323,6 @@ public final class EndPhantomSpawnController {
         return highRemaining > lowRemaining;
     }
 
-    private static LayerCount countNearbyCityLayerPhantoms(ServerLevel level, BlockPos center, @Nullable Phantom exclude) {
-        int low = 0;
-        int high = 0;
-        for (Phantom phantom : level.getEntitiesOfClass(Phantom.class, new AABB(center).inflate(64.0D))) {
-            if (!phantom.isAlive()) {
-                continue;
-            }
-            if (exclude != null && phantom.getUUID().equals(exclude.getUUID())) {
-                continue;
-            }
-            if (phantom.getTags().contains(CITY_HIGH_LAYER_TAG)) {
-                high++;
-            } else if (phantom.getTags().contains(CITY_LOW_LAYER_TAG)) {
-                low++;
-            }
-        }
-        return new LayerCount(low, high);
-    }
-
     private static LayerCount computeCityLayerTargets(int groupSize, int nearbyLow, int nearbyHigh) {
         int existingTagged = nearbyLow + nearbyHigh;
         int totalAfterSpawn = existingTagged + groupSize;
@@ -397,56 +384,67 @@ public final class EndPhantomSpawnController {
         return Mth.clamp(boosted, 0, SPAWN_WEIGHT_SCALE);
     }
 
-    public static void onServerStopped(ServerStoppedEvent event) {
-        END_CITY_CACHE.clear();
-    }
-
-    static boolean isNearEndCity(ServerLevel level, BlockPos pos) {
-        long gameTime = level.getGameTime();
-        Map<Long, EndCityCacheEntry> cacheByChunk = END_CITY_CACHE.computeIfAbsent(level.dimension(), key -> new HashMap<>());
-        long chunkKey = ChunkPos.asLong(pos);
-        EndCityCacheEntry cached = cacheByChunk.get(chunkKey);
-        if (cached != null && cached.expiresAtTick >= gameTime) {
-            return cached.nearEndCity;
-        }
-
-        BlockPos nearest = level.findNearestMapStructure(END_CITY_BONUS_ZONE, pos, END_CITY_SEARCH_RADIUS_CHUNKS, false);
-        boolean nearEndCity = nearest != null
-                && horizontalDistSqr(nearest, pos) <= (long) END_CITY_BONUS_RADIUS_BLOCKS * END_CITY_BONUS_RADIUS_BLOCKS;
-        cacheByChunk.put(chunkKey, new EndCityCacheEntry(nearEndCity, gameTime + END_CITY_CACHE_TTL_TICKS));
-        if (cacheByChunk.size() > END_CITY_CACHE_MAX_ENTRIES) {
-            trimCache(cacheByChunk, gameTime);
-        }
-        return nearEndCity;
-    }
-
-    private static void trimCache(Map<Long, EndCityCacheEntry> cacheByChunk, long gameTime) {
-        Iterator<Map.Entry<Long, EndCityCacheEntry>> iterator = cacheByChunk.entrySet().iterator();
-        while (iterator.hasNext()) {
-            Map.Entry<Long, EndCityCacheEntry> entry = iterator.next();
-            if (entry.getValue().expiresAtTick < gameTime) {
-                iterator.remove();
-            }
-        }
-
-        if (cacheByChunk.size() <= END_CITY_CACHE_MAX_ENTRIES) {
+    public static void onChunkLoad(ChunkEvent.Load event) {
+        if (!(event.getLevel() instanceof ServerLevel level) || !level.dimension().equals(Level.END)) {
             return;
         }
 
-        Iterator<Long> keyIterator = cacheByChunk.keySet().iterator();
-        while (cacheByChunk.size() > END_CITY_CACHE_MAX_ENTRIES && keyIterator.hasNext()) {
-            keyIterator.next();
-            keyIterator.remove();
+        var starts = event.getChunk().getAllStarts();
+        if (starts.isEmpty()) {
+            return;
+        }
+        var registry = level.registryAccess().registryOrThrow(Registries.STRUCTURE);
+        for (var start : starts.values()) {
+            if (start.isValid() && registry.wrapAsHolder(start.getStructure()).is(END_CITY_BONUS_ZONE)) {
+                LOADED_CITIES.computeIfAbsent(level, key -> new LongOpenHashSet())
+                        .add(event.getChunk().getPos().toLong());
+                return;
+            }
         }
     }
 
-    private static long horizontalDistSqr(BlockPos a, BlockPos b) {
-        long dx = (long) a.getX() - b.getX();
-        long dz = (long) a.getZ() - b.getZ();
-        return dx * dx + dz * dz;
+    public static void onChunkUnload(ChunkEvent.Unload event) {
+        if (event.getLevel() instanceof ServerLevel level) {
+            LongSet cities = LOADED_CITIES.get(level);
+            if (cities != null) {
+                cities.remove(event.getChunk().getPos().toLong());
+                if (cities.isEmpty()) {
+                    LOADED_CITIES.remove(level);
+                }
+            }
+        }
     }
 
-    private record LayerCount(int low, int high) {}
+    public static void onServerStopped(ServerStoppedEvent event) {
+        LOADED_CITIES.clear();
+    }
 
-    private record EndCityCacheEntry(boolean nearEndCity, long expiresAtTick) {}
+    static boolean isNearEndCity(ServerLevel level, BlockPos pos) {
+        LongSet cities = LOADED_CITIES.get(level);
+        if (cities == null) {
+            return false;
+        }
+
+        // Vanilla locates End Cities at the start chunk's minimum X and Z.
+        // Probe at most 9 x 9 keys without requesting chunks or generating structures.
+        int radius = END_CITY_BONUS_RADIUS_BLOCKS;
+        for (int x = (pos.getX() - radius) >> 4; x <= (pos.getX() + radius) >> 4; x++) {
+            for (int z = (pos.getZ() - radius) >> 4; z <= (pos.getZ() + radius) >> 4; z++) {
+                if (cities.contains(ChunkPos.asLong(x, z))) {
+                    int dx = (x << 4) - pos.getX();
+                    int dz = (z << 4) - pos.getZ();
+                    if (dx * dx + dz * dz <= radius * radius) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private record PatrolCount(int total, int low, int high) {
+    }
+
+    private record LayerCount(int low, int high) {
+    }
 }
