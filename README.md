@@ -4,7 +4,7 @@ Better Phantoms is a NeoForge mod that moves phantoms out of the Overworld and t
 
 ## Features
 
-- Disables natural Overworld phantom spawning.
+- Prevents phantoms from entering the Overworld, including spawns from other mods.
 - Disables insomnia-triggered phantom spawning.
 - Adds crystal-triggered phantom waves during the Ender Dragon fight.
 - Applies a short frenzy to active fight phantoms when the final crystal is destroyed.
