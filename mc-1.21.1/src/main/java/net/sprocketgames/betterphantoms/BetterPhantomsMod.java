@@ -8,6 +8,7 @@ import net.neoforged.fml.ModContainer;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.fml.config.ModConfig;
 import net.neoforged.neoforge.common.NeoForge;
+import net.neoforged.neoforge.event.entity.EntityJoinLevelEvent;
 import net.neoforged.neoforge.event.entity.living.MobSpawnEvent;
 import net.neoforged.neoforge.event.entity.living.FinalizeSpawnEvent;
 
@@ -19,6 +20,7 @@ public class BetterPhantomsMod {
         modContainer.registerConfig(ModConfig.Type.COMMON, Config.SPEC);
         NeoForge.EVENT_BUS.addListener(BetterPhantomsMod::onSpawnPlacementCheck);
         NeoForge.EVENT_BUS.addListener(BetterPhantomsMod::onFinalizeSpawn);
+        NeoForge.EVENT_BUS.addListener(BetterPhantomsMod::onEntityJoin);
         NeoForge.EVENT_BUS.addListener(EndPhantomSpawnController::onChunkLoad);
         NeoForge.EVENT_BUS.addListener(EndPhantomSpawnController::onChunkUnload);
         NeoForge.EVENT_BUS.addListener(DragonFightPhantomManager::onEntityJoin);
@@ -68,6 +70,14 @@ public class BetterPhantomsMod {
         MobSpawnType spawnType = event.getSpawnType();
         if (spawnType == MobSpawnType.NATURAL || spawnType == MobSpawnType.CHUNK_GENERATION) {
             event.setSpawnCancelled(true);
+        }
+    }
+
+    private static void onEntityJoin(EntityJoinLevelEvent event) {
+        if (Config.disableOverworldPhantomSpawning
+                && event.getEntity().getType() == EntityType.PHANTOM
+                && event.getLevel().dimension().equals(Level.OVERWORLD)) {
+            event.setCanceled(true);
         }
     }
 }
